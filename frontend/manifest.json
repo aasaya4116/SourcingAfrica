@@ -1,8 +1,10 @@
 {
   "name": "Sourcing Africa",
   "short_name": "Sourcing Africa",
-  "description": "African news intelligence — on-demand Q&A",
+  "id": "/",
+  "description": "Your concise African business and technology intelligence brief",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
   "background_color": "#0a0a0a",
   "theme_color": "#0a0a0a",

@@ -8,13 +8,14 @@ Sources are configured in config.json:
   - gdelt.queries[]  : headline-level breadth across the open web
 """
 
+import base64
 import json
 import os
 import logging
 import re
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import feedparser
@@ -22,6 +23,9 @@ import requests
 from apscheduler.schedulers.blocking import BlockingScheduler
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
+from google.auth.transport.requests import Request as GoogleAuthRequest
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
 
 load_dotenv()
 
@@ -77,6 +81,139 @@ def enrich(article: dict, message_id: str):
             log.info("Enriched: [%s] %s", article["source"], article["subject"][:60])
     except Exception as exc:
         log.warning("Enrich failed for '%s': %s", article.get("subject", "")[:60], exc)
+
+
+# ── Gmail newsletters ───────────────────────────────────────────────────────────────────────
+
+def gmail_configured() -> bool:
+    return all(os.environ.get(key) for key in (
+        "GMAIL_CLIENT_ID", "GMAIL_CLIENT_SECRET", "GMAIL_REFRESH_TOKEN"
+    ))
+
+
+def get_gmail_service():
+    creds = Credentials(
+        token=None,
+        refresh_token=os.environ["GMAIL_REFRESH_TOKEN"],
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=os.environ["GMAIL_CLIENT_ID"],
+        client_secret=os.environ["GMAIL_CLIENT_SECRET"],
+        scopes=["https://www.googleapis.com/auth/gmail.readonly"],
+    )
+    creds.refresh(GoogleAuthRequest())
+    return build("gmail", "v1", credentials=creds, cache_discovery=False)
+
+
+def _decode_gmail_part(part: dict) -> bytes:
+    data = part.get("body", {}).get("data", "")
+    return base64.urlsafe_b64decode(data + "==") if data else b""
+
+
+def _html_to_text(html: str) -> str:
+    soup = BeautifulSoup(html, "lxml")
+    for tag in soup(["script", "style", "img", "nav", "footer"]):
+        tag.decompose()
+    # Preserve destination URLs because many newsletters are link-led.
+    for link in soup.find_all("a", href=True):
+        label = link.get_text(" ", strip=True)
+        href = link.get("href", "")
+        if href.startswith("http") and href not in label:
+            link.replace_with(f"{label} ({href})" if label else href)
+    return re.sub(r"\n{3,}", "\n\n", soup.get_text(separator="\n")).strip()
+
+
+def _extract_gmail_text(payload: dict) -> str:
+    mime = payload.get("mimeType", "")
+    parts = payload.get("parts", [])
+    if mime == "text/plain":
+        return _decode_gmail_part(payload).decode("utf-8", errors="replace")
+    if mime == "text/html":
+        return _html_to_text(_decode_gmail_part(payload).decode("utf-8", errors="replace"))
+
+    plain = ""
+    html_text = ""
+    for part in parts:
+        value = _extract_gmail_text(part)
+        if part.get("mimeType") == "text/plain" and not plain:
+            plain = value
+        elif part.get("mimeType") == "text/html" and not html_text:
+            html_text = value
+        elif part.get("mimeType", "").startswith("multipart/") and not plain:
+            plain = value
+    return plain or html_text
+
+
+def _gmail_header(headers: list[dict], name: str) -> str:
+    for header in headers:
+        if header.get("name", "").lower() == name.lower():
+            return header.get("value", "")
+    return ""
+
+
+def _gmail_date(value: str) -> str:
+    from email.utils import parsedate_to_datetime
+    try:
+        return parsedate_to_datetime(value).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def fetch_gmail_newsletters(gmail_cfg: dict) -> int:
+    if not gmail_configured():
+        log.info("Gmail newsletter ingestion skipped: credentials are not configured")
+        return 0
+
+    senders = gmail_cfg.get("senders", [])
+    if not senders:
+        return 0
+    after = (datetime.now(timezone.utc) - timedelta(days=gmail_cfg.get("lookback_days", 14))).strftime("%Y/%m/%d")
+    sender_query = " OR ".join(f"from:{sender['match']}" for sender in senders)
+    query = f"({sender_query}) after:{after}"
+    service = get_gmail_service()
+    sender_map = {s["match"].lower(): s["name"] for s in senders}
+
+    message_refs = []
+    page_token = None
+    while True:
+        args = {"userId": "me", "q": query, "maxResults": 500}
+        if page_token:
+            args["pageToken"] = page_token
+        result = service.users().messages().list(**args).execute()
+        message_refs.extend(result.get("messages", []))
+        page_token = result.get("nextPageToken")
+        if not page_token:
+            break
+
+    new_count = 0
+    for ref in message_refs:
+        message = service.users().messages().get(userId="me", id=ref["id"], format="full").execute()
+        payload = message.get("payload", {})
+        headers = payload.get("headers", [])
+        message_id = _gmail_header(headers, "Message-ID") or f"gmail:{ref['id']}"
+        if article_exists(message_id):
+            continue
+
+        from_header = _gmail_header(headers, "From")
+        source = "Newsletter"
+        for match, name in sender_map.items():
+            if match in from_header.lower():
+                source = name
+                break
+        article = {
+            "message_id": message_id,
+            "source": source,
+            "subject": _gmail_header(headers, "Subject") or "(no subject)",
+            "date": _gmail_date(_gmail_header(headers, "Date")),
+            "body": _extract_gmail_text(payload),
+            "from_addr": from_header,
+            "url": None,
+            "image_url": None,
+        }
+        insert_article(article)
+        enrich(article, message_id)
+        new_count += 1
+        log.info("Stored Gmail: [%s] %s", source, article["subject"][:80])
+    return new_count
 
 
 # ── RSS feeds ─────────────────────────────────────────────────────────────────
@@ -295,6 +432,13 @@ def run_ingestor():
     cfg = load_config()
     init_db()
     total = 0
+
+    gmail_cfg = cfg.get("gmail", {})
+    if gmail_cfg.get("enabled"):
+        try:
+            total += fetch_gmail_newsletters(gmail_cfg)
+        except Exception as exc:
+            log.error("Gmail newsletter fetch failed: %s", exc, exc_info=True)
 
     for feed_cfg in cfg.get("rss", {}).get("feeds", []):
         try:

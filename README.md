@@ -1,6 +1,6 @@
 # SourcingAfrica — African Tech Intelligence Pipeline
 
-An automated intelligence system that tracks African technology and macro trends using the ADE framework (Automation, Discovery, Emergence). Aggregates news from across the open web, deduplicates, enriches each story with Claude, and serves it as a browsable feed plus on-demand Q&A.
+An automated intelligence system that turns trusted African business and technology newsletters plus open-web reporting into a concise scheduled briefing. The installed PWA delivers each edition as an iPhone notification, with the feed and Q&A available as secondary tools.
 
 ---
 
@@ -13,17 +13,17 @@ African tech ecosystems — from Lagos to Nairobi to Cairo — generate signific
 ## Architecture
 
 ```
-RSS feeds + GDELT  →  Ingestor  →  Supabase (Postgres)  →  Claude enrichment  →  FastAPI + PWA
+Gmail newsletters + RSS + GDELT  →  Supabase  →  Claude briefing  →  iOS Web Push + PWA
 ```
 
 **Stage 1 — Ingestor** (`ingestor/ingestor.py`)
-Polls a configurable set of African tech/business RSS feeds plus the GDELT global news index every few hours. Deduplicates by URL / entry ID and stores raw articles in Supabase.
+Reads Semafor Africa, Bloomberg Africa, and Tech Safari from Gmail using read-only OAuth, then supplements them with curated RSS feeds and GDELT. Deduplicates and stores source material in Supabase.
 
 **Stage 2 — Enrichment** (`backend/qa.py`)
-Claude summarises each full-text article (summary, takeaways, "so what"), tags it by country and topic, and splits long newsletter digests into individual stories. GDELT headlines are tagged by source country for free (no model call) and shown as link-outs.
+Claude summarises source material and generates a five-development intelligence briefing with cross-story patterns, why-it-matters analysis, and signals to watch.
 
 **Stage 3 — Serve** (`backend/app.py` + `frontend/`)
-A FastAPI backend serves a PWA: a deduped daily feed, article detail, a Claude-curated top 5, and natural-language Q&A across the archive. Every endpoint sits behind Supabase Auth with per-user rate limits, so the deployment's Anthropic key is never spendable by whoever has the URL.
+A FastAPI backend serves the briefing-first PWA and sends standards-based Web Push notifications on a configurable schedule. On iPhone, install the PWA to the Home Screen and enable notifications from inside the app. Every data endpoint sits behind Supabase Auth.
 
 ---
 
@@ -31,7 +31,7 @@ A FastAPI backend serves a PWA: a deduped daily feed, article detail, a Claude-c
 
 | Layer | Technology |
 |---|---|
-| Ingestion | Python 3 · feedparser · GDELT DOC 2.0 API |
+| Ingestion | Gmail API · feedparser · GDELT DOC 2.0 API |
 | Database | Supabase PostgreSQL (`psycopg2`) |
 | AI Analysis | Anthropic Claude API |
 | Backend | FastAPI · uvicorn · APScheduler |
@@ -43,6 +43,9 @@ A FastAPI backend serves a PWA: a deduped daily feed, article detail, a Claude-c
 ## Key Features
 
 - Automated polling of RSS + GDELT with URL-based deduplication
+- Read-only ingestion from Semafor Africa, Bloomberg Africa, and Tech Safari newsletters
+- Monday/Wednesday/Friday briefing generation with configurable time zone
+- iOS Home Screen Web Push notifications that deep-link to the latest brief
 - Per-article Claude summaries, takeaways, and ADE-framework tagging
 - Country/topic tagging (free from GDELT metadata where available)
 - Claude-curated daily top 5, plus Q&A over the archive with live web search
@@ -95,13 +98,24 @@ python scripts/prune_offtopic.py --apply   # remove off-topic GDELT headlines
 
 ### Deploy (Railway)
 
-Set `ANTHROPIC_API_KEY`, `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_ANON_KEY` and
-`ALLOWED_EMAILS` in Railway → Variables. Railway builds from the `Dockerfile` and
+Set the required database, Anthropic, Supabase Auth, Gmail OAuth, VAPID, and
+briefing schedule variables listed in `.env.example` in Railway → Variables. Railway builds from the `Dockerfile` and
 runs a single process: uvicorn, with ingestion scheduled inside it. That matters —
 the ingestor used to run as a backgrounded process next to uvicorn, so when it
 died the platform saw a healthy container and the archive went stale unnoticed.
 
 All persistence lives in Supabase — nothing is written to the container filesystem.
+
+### Enable iPhone notifications
+
+1. Open the deployed site in Safari and choose **Share → Add to Home Screen**.
+2. Open Sourcing Africa from its Home Screen icon and sign in.
+3. Tap **Enable notifications** on the Brief tab and allow the iOS prompt.
+
+Generate Railway-ready VAPID values once with
+`python scripts/generate_vapid_keys.py`, then store both values in Railway.
+Never commit the private key. If Gmail OAuth needs to be reconnected, run
+`python scripts/generate_gmail_refresh_token.py path/to/client_secret.json`.
 
 ---
 

@@ -3,6 +3,7 @@ PostgreSQL (Supabase) database layer for Sourcing Africa.
 """
 
 import os
+import json
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
@@ -100,6 +101,32 @@ def init_db():
                     value TEXT NOT NULL
                 )
             """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS briefings (
+                    id               SERIAL PRIMARY KEY,
+                    title            TEXT NOT NULL,
+                    payload_json     TEXT NOT NULL,
+                    article_ids_json TEXT NOT NULL DEFAULT '[]',
+                    generated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+            """)
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_briefings_generated ON briefings(generated_at DESC)")
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS push_subscriptions (
+                    id                SERIAL PRIMARY KEY,
+                    user_id           TEXT NOT NULL,
+                    endpoint          TEXT UNIQUE NOT NULL,
+                    subscription_json TEXT NOT NULL,
+                    active            BOOLEAN NOT NULL DEFAULT TRUE,
+                    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+            """)
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_push_user ON push_subscriptions(user_id)")
+            # These tables are server-only. RLS prevents accidental exposure if
+            # they are ever surfaced through Supabase's data API.
+            cur.execute("ALTER TABLE briefings ENABLE ROW LEVEL SECURITY")
+            cur.execute("ALTER TABLE push_subscriptions ENABLE ROW LEVEL SECURITY")
 
 
 def article_exists(message_id: str) -> bool:
@@ -118,6 +145,8 @@ def get_article_id(message_id: str) -> int | None:
 
 
 def insert_article(a: dict):
+    message_id = a.get("message_id") or ""
+    canonical_url = a.get("url") or (message_id if message_id.startswith("http") else None)
     with _conn() as conn:
         with conn.cursor() as cur:
             cur.execute("""
@@ -128,7 +157,7 @@ def insert_article(a: dict):
                      %(from_addr)s, %(image_url)s, %(parent_id)s, %(url)s)
                 ON CONFLICT (message_id) DO NOTHING
             """, {**a, "image_url": a.get("image_url"), "parent_id": a.get("parent_id"),
-                  "url": a.get("url") or a.get("message_id")})
+                  "url": canonical_url})
 
 
 def get_article_by_id(article_id: int) -> dict | None:
@@ -243,3 +272,98 @@ def set_meta(key: str, value: str):
                 "INSERT INTO meta (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
                 (key, value)
             )
+
+
+def save_briefing(payload: dict, article_ids: list[int]) -> dict:
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """INSERT INTO briefings (title, payload_json, article_ids_json)
+                   VALUES (%s, %s, %s)
+                   RETURNING id, title, payload_json, article_ids_json, generated_at""",
+                (
+                    payload.get("title") or "Sourcing Africa Brief",
+                    json.dumps(payload),
+                    json.dumps(article_ids),
+                ),
+            )
+            return _briefing_row(dict(cur.fetchone()))
+
+
+def _briefing_row(row: dict) -> dict:
+    payload = json.loads(row.pop("payload_json"))
+    article_ids = json.loads(row.pop("article_ids_json") or "[]")
+    generated = row.get("generated_at")
+    if hasattr(generated, "isoformat"):
+        row["generated_at"] = generated.isoformat()
+    return {**row, **payload, "article_ids": article_ids}
+
+
+def get_latest_briefing() -> dict | None:
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT * FROM briefings ORDER BY generated_at DESC LIMIT 1")
+            row = cur.fetchone()
+            return _briefing_row(dict(row)) if row else None
+
+
+def get_briefings(limit: int = 10) -> list[dict]:
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                "SELECT * FROM briefings ORDER BY generated_at DESC LIMIT %s",
+                (limit,),
+            )
+            return [_briefing_row(dict(row)) for row in cur.fetchall()]
+
+
+def upsert_push_subscription(user_id: str, subscription: dict):
+    endpoint = subscription["endpoint"]
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO push_subscriptions
+                       (user_id, endpoint, subscription_json, active, updated_at)
+                   VALUES (%s, %s, %s, TRUE, NOW())
+                   ON CONFLICT (endpoint) DO UPDATE SET
+                       user_id = EXCLUDED.user_id,
+                       subscription_json = EXCLUDED.subscription_json,
+                       active = TRUE,
+                       updated_at = NOW()""",
+                (user_id, endpoint, json.dumps(subscription)),
+            )
+
+
+def deactivate_push_subscription(endpoint: str, user_id: str | None = None):
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            if user_id:
+                cur.execute(
+                    "UPDATE push_subscriptions SET active = FALSE, updated_at = NOW() WHERE endpoint = %s AND user_id = %s",
+                    (endpoint, user_id),
+                )
+            else:
+                cur.execute(
+                    "UPDATE push_subscriptions SET active = FALSE, updated_at = NOW() WHERE endpoint = %s",
+                    (endpoint,),
+                )
+
+
+def get_active_push_subscriptions() -> list[dict]:
+    with _conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT endpoint, subscription_json FROM push_subscriptions WHERE active = TRUE")
+            return [
+                {"endpoint": row["endpoint"], "subscription": json.loads(row["subscription_json"])}
+                for row in cur.fetchall()
+            ]
+
+
+def has_push_subscription(user_id: str) -> bool:
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT 1 FROM push_subscriptions WHERE user_id = %s AND active = TRUE LIMIT 1",
+                (user_id,),
+            )
+            return cur.fetchone() is not None

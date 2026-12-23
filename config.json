@@ -1,5 +1,23 @@
 {
   "poll_hours": 6,
+  "gmail": {
+    "enabled": true,
+    "lookback_days": 14,
+    "senders": [
+      {
+        "name": "Semafor Africa",
+        "match": "semafor.com"
+      },
+      {
+        "name": "Bloomberg Africa",
+        "match": "bloomberg"
+      },
+      {
+        "name": "Tech Safari",
+        "match": "techsafari"
+      }
+    ]
+  },
   "rss": {
     "feeds": [
       {

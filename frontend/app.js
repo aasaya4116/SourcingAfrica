@@ -176,8 +176,154 @@ document.querySelectorAll('.tab').forEach(btn => {
 
     if (tab === 'feed') loadFeed();
     if (tab === 'top5') loadTop5();
+    if (tab === 'brief') loadBriefing();
   });
 });
+
+// ── Briefing ────────────────────────────────────────────────────────────────────────────────
+
+async function loadBriefing() {
+  const content = document.getElementById('briefContent');
+  if (!content) return;
+  content.innerHTML = skeletonCards(5);
+  try {
+    const r = await apiFetch('/api/briefings/latest');
+    if (r.status === 404) {
+      content.innerHTML = `
+        <div class="brief-empty">
+          <span class="overline">First edition pending</span>
+          <h2>Your first brief will appear at the next scheduled delivery.</h2>
+          <p>Recent stories and newsletters are already being gathered in the background.</p>
+        </div>`;
+      return;
+    }
+    if (!r.ok) throw new Error('Could not load briefing');
+    const brief = await r.json();
+    document.getElementById('briefTitle').textContent = brief.title || 'Your Africa Brief';
+    document.getElementById('briefLede').textContent = brief.lede || '';
+    document.getElementById('briefGenerated').textContent =
+      brief.generated_at ? `Generated ${timeAgo(brief.generated_at)}` : 'Latest edition';
+
+    const stories = brief.stories || [];
+    let html = stories.map((story, index) => `
+      <article class="brief-story" data-id="${story.article_id || ''}">
+        <div class="brief-rank">0${index + 1}</div>
+        <div class="brief-story-body">
+          <div class="brief-source">${escHtml(story.source || '')}<span>${fmtDate(story.date)}</span></div>
+          <h2>${escHtml(story.headline || '')}</h2>
+          <p>${escHtml(story.what_happened || '')}</p>
+          <div class="brief-why"><span>Why it matters</span>${escHtml(story.why_it_matters || '')}</div>
+          ${story.watch ? `<div class="brief-watch"><span>Watch</span>${escHtml(story.watch)}</div>` : ''}
+        </div>
+      </article>`).join('');
+
+    if ((brief.patterns || []).length) {
+      html += `<section class="brief-summary-card"><span class="overline">Patterns</span><ul>${brief.patterns.map(x => `<li>${escHtml(x)}</li>`).join('')}</ul></section>`;
+    }
+    if ((brief.watch_next || []).length) {
+      html += `<section class="brief-summary-card"><span class="overline">Watch next</span><ul>${brief.watch_next.map(x => `<li>${escHtml(x)}</li>`).join('')}</ul></section>`;
+    }
+    content.innerHTML = html || '<div class="empty">This briefing has no stories yet.</div>';
+    content.querySelectorAll('.brief-story[data-id]').forEach(card => {
+      if (!card.dataset.id) return;
+      card.addEventListener('click', () => openArticle(card.dataset.id));
+    });
+  } catch {
+    content.innerHTML = '<div class="empty">Could not load the latest briefing.</div>';
+  }
+}
+
+// ── Installed-PWA push notifications ─────────────────────────────────────────────────────────
+
+let appConfig = null;
+
+function base64UrlToUint8Array(value) {
+  const padding = '='.repeat((4 - value.length % 4) % 4);
+  const base64 = (value + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const raw = atob(base64);
+  return Uint8Array.from([...raw].map(ch => ch.charCodeAt(0)));
+}
+
+function isInstalledPwa() {
+  return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+}
+
+async function registerServiceWorker() {
+  if (!('serviceWorker' in navigator)) return null;
+  return navigator.serviceWorker.register('/sw.js', { scope: '/' });
+}
+
+async function refreshPushState() {
+  const button = document.getElementById('pushButton');
+  const status = document.getElementById('pushStatusText');
+  if (!button || !status) return;
+  try {
+    appConfig = appConfig || await (await fetch('/api/config')).json();
+    const supported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+    if (!supported) {
+      status.textContent = isInstalledPwa()
+        ? 'Notifications are not supported by this browser.'
+        : 'On iPhone, add Sourcing Africa to your Home Screen first.';
+      button.disabled = true;
+      return;
+    }
+    if (!appConfig.vapid_public_key) {
+      status.textContent = 'Notifications are waiting for server setup.';
+      button.disabled = true;
+      return;
+    }
+    const state = await (await apiFetch('/api/push/status')).json();
+    if (state.subscribed && Notification.permission === 'granted') {
+      status.textContent = 'Briefings will arrive as iPhone notifications.';
+      button.textContent = 'Notifications on';
+      button.classList.add('enabled');
+      button.disabled = true;
+      return;
+    }
+    status.textContent = isInstalledPwa()
+      ? 'Enable alerts for each new briefing.'
+      : 'Add to Home Screen on iPhone, open the app, then tap enable.';
+    button.disabled = false;
+  } catch {
+    status.textContent = 'Could not check notification status.';
+  }
+}
+
+async function enablePush() {
+  const button = document.getElementById('pushButton');
+  const status = document.getElementById('pushStatusText');
+  button.disabled = true;
+  status.textContent = 'Requesting permission…';
+  try {
+    appConfig = appConfig || await (await fetch('/api/config')).json();
+    const registration = await registerServiceWorker();
+    if (!registration || !('PushManager' in window)) throw new Error('Install the app to your Home Screen first.');
+    const permission = await Notification.requestPermission();
+    if (permission !== 'granted') throw new Error('Notifications were not allowed.');
+    let subscription = await registration.pushManager.getSubscription();
+    if (!subscription) {
+      subscription = await registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: base64UrlToUint8Array(appConfig.vapid_public_key),
+      });
+    }
+    const response = await apiFetch('/api/push/subscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(subscription.toJSON()),
+    });
+    if (!response.ok) throw new Error('Could not save the notification subscription.');
+    status.textContent = 'Briefings will arrive as iPhone notifications.';
+    button.textContent = 'Notifications on';
+    button.classList.add('enabled');
+  } catch (error) {
+    status.textContent = error.message || 'Could not enable notifications.';
+    button.disabled = false;
+  }
+}
+
+document.getElementById('pushButton')?.addEventListener('click', enablePush);
+registerServiceWorker().catch(() => {});
 
 // ── Dynamic suggestions ───────────────────────────────────────────────────────
 
@@ -589,7 +735,8 @@ modalOverlay.addEventListener('click', e => {
 function initAppData() {
   checkStatus();
   loadSuggestions();
-  loadTop5();
+  loadBriefing();
+  refreshPushState();
 }
 window.initAppData = initAppData;
 

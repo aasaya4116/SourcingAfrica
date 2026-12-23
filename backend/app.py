@@ -21,8 +21,14 @@ from pydantic import BaseModel, Field
 
 from backend import ratelimit
 from backend.auth import current_user, user_id
-from backend.db import init_db, get_recent_articles, get_sources, count_articles, get_meta
+from backend.db import (
+    init_db, get_recent_articles, get_sources, count_articles, get_meta,
+    get_latest_briefing, get_briefings, upsert_push_subscription,
+    deactivate_push_subscription, has_push_subscription,
+)
 from backend.qa import answer, summarize_article, backfill_summaries, backfill_tags, generate_suggestions, get_top5
+from backend.briefing import generate_briefing
+from backend.push import push_configured, send_briefing_push
 
 ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = ROOT / "frontend"
@@ -35,6 +41,7 @@ log = logging.getLogger("uvicorn.error")
 # inside this process means a crash is this process's crash — visible, and
 # restarted by the platform.
 RUN_INGESTOR = os.environ.get("RUN_INGESTOR", "1") != "0"
+RUN_BRIEFING = os.environ.get("RUN_BRIEFING", "1") != "0"
 
 # Per-user hourly ceilings. Tuned for a handful of testers, not for scale —
 # raise them deliberately, with the per-question cost in mind.
@@ -53,6 +60,14 @@ def _ingest_once():
     try:
         run_ingestor()
         set_meta("last_sync_status", "ok")
+        # Seed the home screen after the first successful ingestion, but do not
+        # notify: only scheduled editions should interrupt the reader.
+        if RUN_BRIEFING and not get_latest_briefing():
+            try:
+                generate_briefing()
+                log.info("Initial briefing generated after ingestion")
+            except Exception as brief_exc:
+                log.warning("Initial briefing not ready yet: %s", brief_exc)
     except Exception as exc:
         log.error("ingestion cycle failed: %s", exc, exc_info=True)
         set_meta("last_sync_status", f"error: {exc}"[:500])
@@ -68,6 +83,26 @@ def _startup_backfill():
         backfill_tags(limit=25)
     except Exception as exc:
         log.warning("startup backfill failed (non-fatal): %s", exc)
+
+
+def _briefing_once():
+    """Generate the scheduled brief, then fan it out to subscribed devices."""
+    try:
+        briefing = generate_briefing()
+        delivery = send_briefing_push(briefing)
+        log.info(
+            "Briefing %s generated; push sent=%d failed=%d",
+            briefing.get("id"), delivery["sent"], delivery["failed"],
+        )
+    except Exception as exc:
+        log.error("briefing cycle failed: %s", exc, exc_info=True)
+        try:
+            from backend.db import set_meta
+            set_meta("last_briefing_error", str(exc)[:500])
+            set_meta("last_briefing_error_at", datetime.now(timezone.utc).isoformat())
+        except Exception:
+            pass
+        raise
 
 
 # Set at boot when auth can't be verified. Every data route already depends on
@@ -114,20 +149,45 @@ async def lifespan(app: FastAPI):
 
     threading.Thread(target=_startup_backfill, daemon=True).start()
 
-    if RUN_INGESTOR:
+    if RUN_INGESTOR or RUN_BRIEFING:
         from apscheduler.schedulers.background import BackgroundScheduler
-        with open(ROOT / "config.json") as f:
-            poll_hours = json.load(f).get("poll_hours", 6)
+        from apscheduler.triggers.cron import CronTrigger
         _scheduler = BackgroundScheduler(timezone="UTC")
-        _scheduler.add_job(
-            _ingest_once, "interval", hours=poll_hours,
-            id="ingest", max_instances=1, coalesce=True,
-            misfire_grace_time=3600,
-        )
+        if RUN_INGESTOR:
+            with open(ROOT / "config.json") as f:
+                poll_hours = json.load(f).get("poll_hours", 6)
+            _scheduler.add_job(
+                _ingest_once, "interval", hours=poll_hours,
+                id="ingest", max_instances=1, coalesce=True,
+                misfire_grace_time=3600,
+            )
+        if RUN_BRIEFING:
+            brief_days = os.environ.get("BRIEF_DAYS", "mon,wed,fri")
+            brief_hour = int(os.environ.get("BRIEF_HOUR", "7"))
+            brief_minute = int(os.environ.get("BRIEF_MINUTE", "30"))
+            brief_timezone = os.environ.get("BRIEF_TIMEZONE", "America/New_York")
+            _scheduler.add_job(
+                _briefing_once,
+                CronTrigger(
+                    day_of_week=brief_days,
+                    hour=brief_hour,
+                    minute=brief_minute,
+                    timezone=brief_timezone,
+                ),
+                id="briefing", max_instances=1, coalesce=True,
+                misfire_grace_time=7200,
+            )
         _scheduler.start()
-        # Kick one cycle now rather than waiting a full interval after a deploy.
-        threading.Thread(target=_ingest_once, daemon=True).start()
-        log.info("Ingestor scheduled every %dh", poll_hours)
+        if RUN_INGESTOR:
+            # Kick ingestion now. Briefings intentionally wait for their cron
+            # slot so a redeploy never creates an unsolicited duplicate alert.
+            threading.Thread(target=_ingest_once, daemon=True).start()
+            log.info("Ingestor scheduled every %dh", poll_hours)
+        if RUN_BRIEFING:
+            log.info(
+                "Briefing scheduled %s at %02d:%02d %s",
+                brief_days, brief_hour, brief_minute, brief_timezone,
+            )
 
     yield
 
@@ -167,6 +227,24 @@ class QuestionRequest(BaseModel):
     question: str = Field(max_length=2000)
     days: int = Field(default=30, ge=1, le=365)
     messages: list[Message] = Field(default_factory=list, max_length=40)
+
+
+class PushKeys(BaseModel):
+    p256dh: str = Field(min_length=10, max_length=1000)
+    auth: str = Field(min_length=5, max_length=500)
+
+
+class PushSubscriptionRequest(BaseModel):
+    endpoint: str = Field(min_length=20, max_length=4000)
+    keys: PushKeys
+
+
+class PushUnsubscribeRequest(BaseModel):
+    endpoint: str = Field(min_length=20, max_length=4000)
+
+
+class GenerateBriefingRequest(BaseModel):
+    notify: bool = False
 
 
 @app.post("/api/ask")
@@ -270,14 +348,67 @@ def top5(user: dict = Depends(current_user)):
     return {"stories": get_top5()}
 
 
+@app.get("/api/briefings/latest")
+def latest_briefing(user: dict = Depends(current_user)):
+    briefing = get_latest_briefing()
+    if not briefing:
+        raise HTTPException(status_code=404, detail="No briefing has been generated yet")
+    return briefing
+
+
+@app.get("/api/briefings")
+def briefings(limit: int = Query(default=10, ge=1, le=30),
+              user: dict = Depends(current_user)):
+    return {"briefings": get_briefings(limit)}
+
+
+@app.post("/api/briefings/generate")
+def create_briefing(req: GenerateBriefingRequest, uid: str = Depends(user_id)):
+    ratelimit.check("briefing", uid, limit=5, window=86400)
+    try:
+        briefing = generate_briefing()
+        delivery = send_briefing_push(briefing) if req.notify else None
+        return {"briefing": briefing, "delivery": delivery}
+    except Exception as exc:
+        log.error("manual briefing generation failed: %s", exc, exc_info=True)
+        raise HTTPException(status_code=502, detail=str(exc)[:300])
+
+
+@app.get("/api/push/status")
+def push_status(uid: str = Depends(user_id)):
+    return {
+        "configured": push_configured(),
+        "subscribed": has_push_subscription(uid),
+    }
+
+
+@app.post("/api/push/subscribe")
+def subscribe_push(req: PushSubscriptionRequest, uid: str = Depends(user_id)):
+    if not push_configured():
+        raise HTTPException(status_code=503, detail="Push notifications are not configured")
+    if not req.endpoint.startswith("https://"):
+        raise HTTPException(status_code=400, detail="Push endpoint must use HTTPS")
+    upsert_push_subscription(uid, req.model_dump())
+    return {"subscribed": True}
+
+
+@app.post("/api/push/unsubscribe")
+def unsubscribe_push(req: PushUnsubscribeRequest, uid: str = Depends(user_id)):
+    deactivate_push_subscription(req.endpoint, uid)
+    return {"subscribed": False}
+
+
 @app.get("/api/status")
 def status(user: dict = Depends(current_user)):
+    latest = get_latest_briefing()
     return {
         "status": "ok",
         "total_articles": count_articles(),
         "sources": get_sources(),
         "last_sync_at": get_meta("last_sync_at"),
         "last_sync_status": get_meta("last_sync_status"),
+        "latest_briefing_at": latest.get("generated_at") if latest else None,
+        "push_configured": push_configured(),
     }
 
 
@@ -291,6 +422,13 @@ def config():
         "supabase_url": os.environ.get("SUPABASE_URL", ""),
         "supabase_anon_key": os.environ.get("SUPABASE_ANON_KEY", ""),
         "auth_disabled": os.environ.get("AUTH_DISABLED", "0") == "1",
+        "vapid_public_key": os.environ.get("VAPID_PUBLIC_KEY", ""),
+        "brief_schedule": {
+            "days": os.environ.get("BRIEF_DAYS", "mon,wed,fri"),
+            "hour": int(os.environ.get("BRIEF_HOUR", "7")),
+            "minute": int(os.environ.get("BRIEF_MINUTE", "30")),
+            "timezone": os.environ.get("BRIEF_TIMEZONE", "America/New_York"),
+        },
     }
 
 
@@ -311,6 +449,7 @@ def healthz():
         "auth_configured": not AUTH_MISCONFIGURED,
         "env_present": present,
         "missing": missing,
+        "push_configured": push_configured(),
         "serving": "degraded — data endpoints return 503" if AUTH_MISCONFIGURED else "normal",
     }
 
@@ -333,6 +472,14 @@ async def revalidate_frontend(request, call_next):
 
 
 app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+
+
+@app.get("/sw.js")
+def service_worker():
+    response = FileResponse(str(FRONTEND_DIR / "sw.js"), media_type="application/javascript")
+    response.headers["Service-Worker-Allowed"] = "/"
+    response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 @app.get("/{full_path:path}")

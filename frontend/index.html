@@ -51,7 +51,7 @@
   </header>
 
   <nav class="tab-bar">
-    <button class="tab active" data-tab="top5">Top 5</button>
+    <button class="tab active" data-tab="brief">Brief</button>
     <button class="tab" data-tab="ask">Ask</button>
     <button class="tab" data-tab="feed">Recent</button>
   </nav>
@@ -89,21 +89,17 @@
     </div>
   </main>
 
-  <!-- ── Top 5 tab (home) ── -->
-  <main class="tab-content active" id="tab-top5">
+  <!-- ── Brief tab (home) ── -->
+  <main class="tab-content active" id="tab-brief">
 
     <!-- Landing hero -->
     <section class="hero">
       <div class="hero-copy">
-        <span class="overline">Daily African intelligence</span>
-        <h1 class="hero-title">African business &amp; tech, distilled to the <em>five stories</em> that matter.</h1>
-        <p class="hero-lede">Sourcing Africa scans trusted publications and the global GDELT news graph, then uses AI to rank what's worth your attention — and answers your questions about the continent in plain language.</p>
+        <span class="overline">Your Africa intelligence brief</span>
+        <h1 class="hero-title" id="briefTitle">Five developments worth <em>your attention.</em></h1>
+        <p class="hero-lede" id="briefLede">A concise briefing on the African business and technology signals that matter.</p>
         <div class="hero-meta">
-          <span class="hero-stat"><strong id="heroCount">—</strong> stories tracked</span>
-          <span class="hero-dot">•</span>
-          <span class="hero-stat"><strong id="heroSources">—</strong> trusted sources</span>
-          <span class="hero-dot">•</span>
-          <span class="hero-stat">Refreshed daily</span>
+          <span class="hero-stat" id="briefGenerated">Preparing your first brief…</span>
         </div>
       </div>
 
@@ -149,10 +145,19 @@
       </div>
     </section>
 
-    <div class="section-head"><span class="overline">Today's top 5</span></div>
+    <section class="push-card" id="pushCard">
+      <div class="push-icon" aria-hidden="true">◎</div>
+      <div class="push-copy">
+        <strong>Get the brief on your iPhone</strong>
+        <span id="pushStatusText">Add Sourcing Africa to your Home Screen, then enable notifications.</span>
+      </div>
+      <button class="push-button" id="pushButton" type="button">Enable notifications</button>
+    </section>
 
-    <div class="top5-list" id="top5List">
-      <div class="loading">Loading top stories…</div>
+    <div class="section-head"><span class="overline">The five that matter</span></div>
+
+    <div class="brief-content" id="briefContent">
+      <div class="loading">Loading your latest briefing…</div>
     </div>
   </main>
 
