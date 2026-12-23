@@ -11,8 +11,8 @@ self.addEventListener('push', event => {
     data.title || 'Your Africa Brief is ready',
     {
       body: data.body || 'Five developments worth your attention.',
-      icon: '/static/icon-192.png',
-      badge: '/static/icon-192.png',
+      icon: '/icon-192.png',
+      badge: '/icon-192.png',
       tag: data.tag || 'sourcing-africa-brief',
       data: { url: data.url || '/?brief=latest' },
     },

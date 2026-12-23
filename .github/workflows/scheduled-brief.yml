@@ -9,15 +9,24 @@ on:
 jobs:
   generate-and-notify:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
-      - name: Wake service and generate briefing
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install briefing dependencies
+        run: pip install -r requirements.txt
+      - name: Ingest, generate, and notify
         env:
-          BRIEFING_URL: ${{ secrets.BRIEFING_URL }}
-          CRON_SECRET: ${{ secrets.CRON_SECRET }}
-        run: |
-          curl --fail --show-error --silent \
-            --retry 4 --retry-all-errors --retry-delay 20 \
-            --max-time 900 \
-            -X POST "${BRIEFING_URL}/api/internal/briefing-cycle" \
-            -H "X-Cron-Secret: ${CRON_SECRET}"
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GMAIL_CLIENT_ID: ${{ secrets.GMAIL_CLIENT_ID }}
+          GMAIL_CLIENT_SECRET: ${{ secrets.GMAIL_CLIENT_SECRET }}
+          GMAIL_REFRESH_TOKEN: ${{ secrets.GMAIL_REFRESH_TOKEN }}
+          VAPID_PUBLIC_KEY: ${{ secrets.VAPID_PUBLIC_KEY }}
+          VAPID_PRIVATE_KEY: ${{ secrets.VAPID_PRIVATE_KEY }}
+          VAPID_SUBJECT: ${{ secrets.VAPID_SUBJECT }}
+          ENRICH_ON_INGEST: "0"
+        run: python scripts/run_briefing_cycle.py

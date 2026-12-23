@@ -1,4 +1,4 @@
-"""Create the read-only Gmail refresh token used by Railway.
+"""Create the read-only Gmail refresh token used by the scheduled briefing job.
 
 Usage: python scripts/generate_gmail_refresh_token.py path/to/client_secret.json
 """

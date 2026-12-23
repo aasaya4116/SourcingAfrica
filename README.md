@@ -22,8 +22,8 @@ Reads Semafor Africa, Bloomberg Africa, and Tech Safari from Gmail using read-on
 **Stage 2 — Enrichment** (`backend/qa.py`)
 Claude summarises source material and generates a five-development intelligence briefing with cross-story patterns, why-it-matters analysis, and signals to watch.
 
-**Stage 3 — Serve** (`backend/app.py` + `frontend/`)
-A FastAPI backend serves the briefing-first PWA and sends standards-based Web Push notifications on a configurable schedule. On iPhone, install the PWA to the Home Screen and enable notifications from inside the app. Every data endpoint sits behind Supabase Auth.
+**Stage 3 — Serve** (`worker/index.js` + `frontend/`)
+A Cloudflare Worker serves the briefing-first PWA and API. GitHub Actions runs the heavier Python ingestion and briefing cycle three times a week, then sends standards-based Web Push notifications. On iPhone, install the PWA to the Home Screen and enable notifications from inside the app. Every data endpoint sits behind Supabase Auth.
 
 ---
 
@@ -34,9 +34,9 @@ A FastAPI backend serves the briefing-first PWA and sends standards-based Web Pu
 | Ingestion | Gmail API · feedparser · GDELT DOC 2.0 API |
 | Database | Supabase PostgreSQL (`psycopg2`) |
 | AI Analysis | Anthropic Claude API |
-| Backend | FastAPI · uvicorn · APScheduler |
+| Backend | Cloudflare Workers · Supabase REST |
 | Frontend | PWA — HTML · CSS · JavaScript |
-| Infrastructure | Docker · Railway |
+| Infrastructure | Cloudflare Workers · GitHub Actions |
 
 ---
 
@@ -68,13 +68,16 @@ uv venv && uv pip install -r requirements.txt
 cp .env.example .env
 # Fill in ANTHROPIC_API_KEY, DATABASE_URL, and the Supabase auth vars
 
-# Run the API + PWA. The ingestor runs inside it on a schedule.
+# Run the legacy Python API locally if needed.
 uvicorn backend.app:app --reload
+
+# Run the Cloudflare app locally.
+npm install
+npm run dev
 ```
 
-For local work without setting up sign-in, run with `AUTH_DISABLED=1`. The app
-refuses to start unauthenticated any other way — an open deployment holding an
-Anthropic key is the one failure mode worth making impossible.
+For local Worker development, add secrets with `wrangler secret put` or use a
+gitignored `.dev.vars` file. Never commit the Supabase service-role key.
 
 Edit `config.json` to add/remove RSS feeds or tune the GDELT queries. Dead feeds
 fail gracefully per-source; a *malformed* GDELT query raises, because a query
@@ -96,19 +99,23 @@ python scripts/prune_offtopic.py           # dry run
 python scripts/prune_offtopic.py --apply   # remove off-topic GDELT headlines
 ```
 
-### Deploy free (Render + GitHub Actions)
+### Deploy free to Cloudflare
 
-Create a Render Blueprint from this repository's `render.yaml` and select its
-Free web-service plan. Add the required database, Anthropic, Supabase Auth,
-Gmail OAuth, and VAPID values listed in `.env.example`. The free service can
-sleep between visits; Supabase remains the durable store.
+1. In the correct Supabase project, run `supabase/migrations/001_cloudflare.sql`
+   once in the SQL editor.
+2. Create a Cloudflare API token with Workers Scripts edit access. Add it and
+   the account ID to GitHub as `CLOUDFLARE_API_TOKEN` and
+   `CLOUDFLARE_ACCOUNT_ID`.
+3. Add these Worker secrets with `wrangler secret put`: `SUPABASE_URL`,
+   `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `ANTHROPIC_API_KEY`,
+   `ALLOWED_EMAILS`, `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and
+   `VAPID_SUBJECT`.
+4. Add the scheduled-job secrets listed in `.github/workflows/scheduled-brief.yml`
+   to GitHub Actions. Pushes to `main` deploy the Worker; the schedule runs at
+   7:30 AM Eastern every Monday, Wednesday, and Friday.
 
-In GitHub Actions secrets, add `BRIEFING_URL` with the Render service URL and
-`CRON_SECRET` with the same generated value stored by Render. The checked-in
-workflow wakes the service at 7:30 AM Eastern every Monday, Wednesday, and
-Friday, runs ingestion, generates the brief, and sends Web Push notifications.
-
-All persistence lives in Supabase — nothing is written to the container filesystem.
+Cloudflare serves the app and API. GitHub's runner performs Gmail/RSS ingestion,
+brief generation, and Web Push delivery. All persistence stays in Supabase.
 
 ### Enable iPhone notifications
 
@@ -116,8 +123,8 @@ All persistence lives in Supabase — nothing is written to the container filesy
 2. Open Sourcing Africa from its Home Screen icon and sign in.
 3. Tap **Enable notifications** on the Brief tab and allow the iOS prompt.
 
-Generate Railway-ready VAPID values once with
-`python scripts/generate_vapid_keys.py`, then store both values in Railway.
+Generate VAPID values once with `python scripts/generate_vapid_keys.py`, then
+store them in Cloudflare and GitHub Actions.
 Never commit the private key. If Gmail OAuth needs to be reconnected, run
 `python scripts/generate_gmail_refresh_token.py path/to/client_secret.json`.
 

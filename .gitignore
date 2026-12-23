@@ -6,4 +6,8 @@ __pycache__/
 *.pyc
 .DS_Store
 .venv/
+node_modules/
+.wrangler/
+.dev.vars
+.dev.vars.*
 *.pdf

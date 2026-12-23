@@ -1,4 +1,4 @@
-"""Print Railway-ready VAPID values without writing private keys to the repo."""
+"""Print Web Push VAPID values without writing private keys to the repo."""
 
 import base64
 
