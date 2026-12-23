@@ -13,14 +13,14 @@ African tech ecosystems — from Lagos to Nairobi to Cairo — generate signific
 ## Architecture
 
 ```
-Gmail newsletters + RSS + GDELT  →  Supabase  →  Claude briefing  →  iOS Web Push + PWA
+Gmail newsletters + RSS + GDELT  →  Supabase  →  free briefing  →  iOS Web Push + PWA
 ```
 
 **Stage 1 — Ingestor** (`ingestor/ingestor.py`)
 Reads Semafor Africa, Bloomberg Africa, and Tech Safari from Gmail using read-only OAuth, then supplements them with curated RSS feeds and GDELT. Deduplicates and stores source material in Supabase.
 
-**Stage 2 — Enrichment** (`backend/qa.py`)
-Claude summarises source material and generates a five-development intelligence briefing with cross-story patterns, why-it-matters analysis, and signals to watch.
+**Stage 2 — Briefing** (`backend/briefing.py`)
+The default no-AI path creates a five-development briefing for free. Claude analysis remains an optional paid enhancement.
 
 **Stage 3 — Serve** (`worker/index.js` + `frontend/`)
 A Cloudflare Worker serves the briefing-first PWA and API. GitHub Actions runs the heavier Python ingestion and briefing cycle three times a week, then sends standards-based Web Push notifications. On iPhone, install the PWA to the Home Screen and enable notifications from inside the app. Every data endpoint sits behind Supabase Auth.
@@ -33,7 +33,7 @@ A Cloudflare Worker serves the briefing-first PWA and API. GitHub Actions runs t
 |---|---|
 | Ingestion | Gmail API · feedparser · GDELT DOC 2.0 API |
 | Database | Supabase PostgreSQL (`psycopg2`) |
-| AI Analysis | Anthropic Claude API |
+| Briefing | Free extractive brief; optional Anthropic Claude analysis |
 | Backend | Cloudflare Workers · Supabase REST |
 | Frontend | PWA — HTML · CSS · JavaScript |
 | Infrastructure | Cloudflare Workers · GitHub Actions |
@@ -57,7 +57,7 @@ A Cloudflare Worker serves the briefing-first PWA and API. GitHub Actions runs t
 
 ## Setup
 
-**Prerequisites:** Python 3, Anthropic API key, a Supabase project
+**Prerequisites:** Python 3 and a Supabase project
 
 ```bash
 git clone https://github.com/aasaya4116/SourcingAfrica.git
@@ -66,7 +66,7 @@ cd SourcingAfrica
 uv venv && uv pip install -r requirements.txt
 
 cp .env.example .env
-# Fill in ANTHROPIC_API_KEY, DATABASE_URL, and the Supabase auth vars
+# Fill in DATABASE_URL and the Supabase auth vars
 
 # Run the legacy Python API locally if needed.
 uvicorn backend.app:app --reload
@@ -106,7 +106,7 @@ python scripts/prune_offtopic.py --apply   # remove off-topic GDELT headlines
 2. Connect this GitHub repository in Cloudflare Workers Builds. Cloudflare
    deploys each push to `main` using `npx wrangler deploy`.
 3. Add these Worker secrets with `wrangler secret put`: `SUPABASE_URL`,
-   `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `ANTHROPIC_API_KEY`,
+   `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`,
    `ALLOWED_EMAILS`, `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and
    `VAPID_SUBJECT`.
 4. Add the scheduled-job secrets listed in `.github/workflows/scheduled-brief.yml`

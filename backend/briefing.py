@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 from datetime import datetime, timezone
 
 import anthropic
@@ -12,6 +13,12 @@ from backend.dedup import collapse_duplicates
 from backend.qa import _model, _strip_fence, _text
 
 log = logging.getLogger(__name__)
+
+SIGNAL_TERMS = (
+    "acqui", "bank", "billion", "capital", "cloud", "deal", "digital",
+    "fintech", "fund", "invest", "market", "million", "policy", "regulat",
+    "startup", "telecom", "trade",
+)
 
 BRIEFING_SYSTEM = """You are the senior editor of Sourcing Africa, a personal African business and technology intelligence brief.
 
@@ -106,17 +113,97 @@ def _normalise(payload: dict, article_map: dict[int, dict]) -> tuple[dict, list[
     return result, article_ids
 
 
-def generate_briefing(days: int = 7) -> dict:
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
-    if not api_key:
-        raise RuntimeError("ANTHROPIC_API_KEY not set")
+def _plain_text(value: str) -> str:
+    """Turn feed HTML into a compact extract without another model call."""
+    value = re.sub(r"<[^>]+>", " ", value or "")
+    return re.sub(r"\s+", " ", value).strip()
 
-    articles = get_articles_since(days, limit=100) or get_recent_articles(limit=60)
-    articles = collapse_duplicates(articles)
-    if len(articles) < 3:
-        raise RuntimeError("Not enough recent source material to create a briefing")
 
-    candidates = articles[:45]
+def _extract(value: str, limit: int = 360) -> str:
+    text = _plain_text(value)
+    if not text:
+        return "Open the original report for the full details."
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    result = " ".join(sentences[:2]).strip()
+    if len(result) <= limit:
+        return result
+    return result[: limit - 1].rsplit(" ", 1)[0] + "…"
+
+
+def _angle(title: str) -> tuple[str, str, str]:
+    lower = title.lower()
+    if any(word in lower for word in ("fund", "rais", "invest", "capital", "acqui", "deal")):
+        return (
+            "Capital is moving toward this part of the market.",
+            "Watch how the money is deployed and whether competitors follow.",
+            "Capital is concentrating around proven African businesses.",
+        )
+    if any(word in lower for word in ("regulat", "policy", "tax", "law", "government", "central bank")):
+        return (
+            "The policy shift could change operating costs and market access.",
+            "Watch implementation dates and how affected companies respond.",
+            "Policy decisions are reshaping the operating environment.",
+        )
+    if any(word in lower for word in ("telecom", "cloud", "data", "energy", "power", "infrastructure")):
+        return (
+            "Infrastructure changes can unlock adoption across several sectors.",
+            "Watch pricing, coverage, and real customer uptake.",
+            "Infrastructure remains a key constraint—and opportunity.",
+        )
+    return (
+        "This is a useful signal about where African business demand is moving.",
+        "Watch for measurable customer, revenue, or market-share impact.",
+        "Execution and adoption will separate durable shifts from headlines.",
+    )
+
+
+def _free_payload(articles: list[dict]) -> dict:
+    """Create a useful five-story brief with no paid AI dependency."""
+    ranked = sorted(
+        articles,
+        key=lambda article: (
+            sum(term in article["subject"].lower() for term in SIGNAL_TERMS),
+            article.get("date") or "",
+        ),
+        reverse=True,
+    )
+    selected = []
+    used_sources = set()
+    for article in ranked:
+        if article["source"] not in used_sources:
+            selected.append(article)
+            used_sources.add(article["source"])
+        if len(selected) == 5:
+            break
+    if len(selected) < 5:
+        remaining = [article for article in ranked if article not in selected]
+        selected.extend(remaining[: 5 - len(selected)])
+
+    patterns = []
+    stories = []
+    for article in selected:
+        why, watch, pattern = _angle(article["subject"])
+        if pattern not in patterns:
+            patterns.append(pattern)
+        stories.append({
+            "article_id": article["id"],
+            "headline": article["subject"],
+            "what_happened": _extract(article.get("body") or ""),
+            "why_it_matters": why,
+            "watch": watch,
+        })
+
+    now = datetime.now(timezone.utc)
+    return {
+        "title": f"Africa Brief — {now.strftime('%b')} {now.day}",
+        "lede": "Five business and technology developments worth your attention.",
+        "stories": stories,
+        "patterns": patterns[:3],
+        "watch_next": [story["watch"] for story in stories[:3]],
+    }
+
+
+def _ai_payload(candidates: list[dict], api_key: str) -> dict:
     context = "\n---\n".join(_article_context(article) for article in candidates)
     client = anthropic.Anthropic(api_key=api_key)
     msg = client.messages.create(
@@ -127,12 +214,32 @@ def generate_briefing(days: int = 7) -> dict:
     )
     raw = _strip_fence(_text(msg))
     try:
-        payload = json.loads(raw)
+        return json.loads(raw)
     except json.JSONDecodeError as exc:
         log.error("Briefing JSON parse failed: %s", raw[:500])
         raise RuntimeError("The model returned an invalid briefing") from exc
 
+
+def generate_briefing(days: int = 7) -> dict:
+    api_key = os.environ.get("ANTHROPIC_API_KEY")
+
+    articles = get_articles_since(days, limit=100) or get_recent_articles(limit=60)
+    articles = collapse_duplicates(articles)
+    if len(articles) < 3:
+        raise RuntimeError("Not enough recent source material to create a briefing")
+
+    candidates = articles[:45]
+    use_ai = os.environ.get("USE_AI_BRIEFING", "0").lower() in {"1", "true", "yes"}
+    if use_ai and api_key:
+        try:
+            payload = _ai_payload(candidates, api_key)
+        except Exception as exc:
+            log.warning("AI briefing unavailable; using the free briefing: %s", exc)
+            payload = _free_payload(candidates)
+    else:
+        payload = _free_payload(candidates)
+
     normalised, article_ids = _normalise(payload, {a["id"]: a for a in candidates})
     if len(normalised["stories"]) < 3:
-        raise RuntimeError("The model did not select enough valid stories")
+        raise RuntimeError("The briefing did not select enough valid stories")
     return save_briefing(normalised, article_ids)

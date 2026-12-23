@@ -29,4 +29,5 @@ jobs:
           VAPID_PRIVATE_KEY: ${{ secrets.VAPID_PRIVATE_KEY }}
           VAPID_SUBJECT: ${{ secrets.VAPID_SUBJECT }}
           ENRICH_ON_INGEST: "0"
+          USE_AI_BRIEFING: "0"
         run: python scripts/run_briefing_cycle.py
