@@ -4,6 +4,7 @@ Serves the PWA and provides API endpoints for Q&A and article browsing.
 """
 
 import json
+import hmac
 import logging
 import os
 import threading
@@ -14,7 +15,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 load_dotenv()
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -371,6 +372,30 @@ def create_briefing(req: GenerateBriefingRequest, uid: str = Depends(user_id)):
         return {"briefing": briefing, "delivery": delivery}
     except Exception as exc:
         log.error("manual briefing generation failed: %s", exc, exc_info=True)
+        raise HTTPException(status_code=502, detail=str(exc)[:300])
+
+
+@app.post("/api/internal/briefing-cycle")
+def scheduled_briefing_cycle(
+    x_cron_secret: str | None = Header(default=None, alias="X-Cron-Secret"),
+):
+    """Wake a sleeping free host, ingest sources, generate, and notify.
+
+    This endpoint deliberately uses a separate shared secret instead of a user
+    session because GitHub Actions runs unattended. It is never exposed to the
+    browser client.
+    """
+    expected = os.environ.get("CRON_SECRET", "")
+    if not expected or not x_cron_secret or not hmac.compare_digest(x_cron_secret, expected):
+        raise HTTPException(status_code=401, detail="Invalid cron secret")
+    try:
+        from ingestor.ingestor import run_ingestor
+        run_ingestor()
+        briefing = generate_briefing()
+        delivery = send_briefing_push(briefing)
+        return {"ok": True, "briefing_id": briefing["id"], "delivery": delivery}
+    except Exception as exc:
+        log.error("scheduled briefing endpoint failed: %s", exc, exc_info=True)
         raise HTTPException(status_code=502, detail=str(exc)[:300])
 
 

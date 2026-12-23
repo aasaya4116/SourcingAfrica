@@ -96,13 +96,17 @@ python scripts/prune_offtopic.py           # dry run
 python scripts/prune_offtopic.py --apply   # remove off-topic GDELT headlines
 ```
 
-### Deploy (Railway)
+### Deploy free (Render + GitHub Actions)
 
-Set the required database, Anthropic, Supabase Auth, Gmail OAuth, VAPID, and
-briefing schedule variables listed in `.env.example` in Railway → Variables. Railway builds from the `Dockerfile` and
-runs a single process: uvicorn, with ingestion scheduled inside it. That matters —
-the ingestor used to run as a backgrounded process next to uvicorn, so when it
-died the platform saw a healthy container and the archive went stale unnoticed.
+Create a Render Blueprint from this repository's `render.yaml` and select its
+Free web-service plan. Add the required database, Anthropic, Supabase Auth,
+Gmail OAuth, and VAPID values listed in `.env.example`. The free service can
+sleep between visits; Supabase remains the durable store.
+
+In GitHub Actions secrets, add `BRIEFING_URL` with the Render service URL and
+`CRON_SECRET` with the same generated value stored by Render. The checked-in
+workflow wakes the service at 7:30 AM Eastern every Monday, Wednesday, and
+Friday, runs ingestion, generates the brief, and sends Web Push notifications.
 
 All persistence lives in Supabase — nothing is written to the container filesystem.
 
