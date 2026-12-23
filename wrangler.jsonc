@@ -3,6 +3,7 @@
   "name": "sourcing-africa",
   "main": "worker/index.js",
   "compatibility_date": "2026-12-22",
+  "keep_vars": true,
   "assets": {
     "directory": "./frontend",
     "binding": "ASSETS",

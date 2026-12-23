@@ -103,9 +103,8 @@ python scripts/prune_offtopic.py --apply   # remove off-topic GDELT headlines
 
 1. In the correct Supabase project, run `supabase/migrations/001_cloudflare.sql`
    once in the SQL editor.
-2. Create a Cloudflare API token with Workers Scripts edit access. Add it and
-   the account ID to GitHub as `CLOUDFLARE_API_TOKEN` and
-   `CLOUDFLARE_ACCOUNT_ID`.
+2. Connect this GitHub repository in Cloudflare Workers Builds. Cloudflare
+   deploys each push to `main` using `npx wrangler deploy`.
 3. Add these Worker secrets with `wrangler secret put`: `SUPABASE_URL`,
    `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `ANTHROPIC_API_KEY`,
    `ALLOWED_EMAILS`, `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and
